@@ -85,7 +85,26 @@ function resolveDefaultSessionId() {
   return undefined;
 }
 
-function renderAnsiDashboard(report, showAllSubs = false) {
+function fmtLocalTime(ts) {
+  if (!ts) return '-';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return String(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtPoolGapAnsi(pool) {
+  const gap = pool?.idleGap;
+  if (!gap) return `${C.dim}-${C.reset}`;
+  if (gap.resetOccurred) return `${C.purple}已跨周期重置${C.reset}`;
+  if (gap.dropPercent >= 5) return `${C.red}⚠ 空窗扣减 -${gap.dropPercent}%${C.reset}`;
+  if (gap.dropPercent >= 1) return `${C.orange}⚠ 空窗扣减 -${gap.dropPercent}%${C.reset}`;
+  if (gap.dropPercent > 0) return `${C.yellow}空窗 -${gap.dropPercent}%${C.reset}`;
+  if (gap.deltaPercent > 0) return `${C.green}+${gap.deltaPercent}%${C.reset}`;
+  return `${C.green}空窗无消耗 (0%)${C.reset}`;
+}
+
+function renderAnsiDashboard(report, showAllSubs = false, showQuotaDetails = false) {
   const { activeSession, costHierarchy } = report;
   const cw = activeSession.contextWindow;
   const lt = activeSession.latestTurn;
@@ -122,6 +141,44 @@ function renderAnsiDashboard(report, showAllSubs = false) {
     `⚡ ${C.bold}会话整体性能:${C.reset} ${C.dim}平均 TTFT:${C.reset} ${C.cyan}${avgTtftStr}${C.reset}  ` +
       `${C.dim}平均 E2E TPS:${C.reset} ${C.green}${avgTpsStr}${C.reset}`
   );
+
+  const qh = report.quotaHistory;
+  if (qh && qh.recordCount > 0) {
+    const poolList = Object.values(qh.pools || {});
+    const activePool = (qh.activePoolKey && qh.pools?.[qh.activePoolKey]) || poolList[0] || null;
+    if (activePool?.lastTurnEnd) {
+      const cyc = activePool.cycleSummary;
+      const cycStr = cyc
+        ? `  ${C.dim}本周期累计:${C.reset} 空窗 -${cyc.cycleIdleDropPercent}% · 本机 -${cyc.cycleLocalDropPercent}%`
+        : '';
+      lines.push(
+        `🪙 ${C.bold}${activePool.label} 快照:${C.reset} 上次结束 ${C.bold}${activePool.lastTurnEnd.remainingPercent}%${C.reset} ${C.dim}(${fmtLocalTime(activePool.lastTurnEnd.ts)})${C.reset} → ` +
+          `${fmtPoolGapAnsi(activePool)}${cycStr}`
+      );
+    }
+    const otherDrops = poolList.filter(
+      (p) => p !== activePool && p.lastTurnEnd && p.idleGap && p.idleGap.dropPercent >= 1
+    );
+    for (const p of otherDrops) {
+      lines.push(
+        `   ${C.dim}${p.label} 联动提醒:${C.reset} 上次结束 ${p.lastTurnEnd.remainingPercent}% (${fmtLocalTime(p.lastTurnEnd.ts)}) → ${fmtPoolGapAnsi(p)}`
+      );
+    }
+    if (showQuotaDetails && qh.recentEvents?.length > 0) {
+      lines.push(`   ${C.dim}最近快照:${C.reset}`);
+      for (const ev of qh.recentEvents.slice(0, 8)) {
+        const tag = ev.event === 'turn_start' ? '轮始' : '轮末';
+        const parts = Object.values(ev.changes || {}).map((c) => {
+          const d =
+            c.deltaPercent === null
+              ? ''
+              : `(${c.deltaPercent > 0 ? '+' : ''}${c.deltaPercent}% ${c.attribution === 'idle' ? '空窗' : c.attribution === 'local' ? '本机' : c.attribution === 'reset' ? '重置' : ''})`;
+          return `${c.label}:${c.remainingPercent}%${d}`;
+        });
+        lines.push(`     ${C.dim}${fmtLocalTime(ev.ts)} [${tag}]${C.reset} ${parts.join(' │ ')}`);
+      }
+    }
+  }
 
   // 2. Context Window Watermark
   lines.push(
@@ -252,6 +309,7 @@ async function main() {
   const args = process.argv.slice(2);
   const watchMode = args.includes('--watch') || args.includes('-w');
   const showAllSubs = args.includes('--all') || args.includes('-a');
+  const showQuotaDetails = args.includes('--quota') || args.includes('-q');
   const positional = args.filter((a) => !a.startsWith('-'));
 
   const runOnce = async () => {
@@ -260,7 +318,7 @@ async function main() {
     if (watchMode) {
       process.stdout.write('\x1b[2J\x1b[H');
     }
-    console.log(renderAnsiDashboard(report, showAllSubs));
+    console.log(renderAnsiDashboard(report, showAllSubs, showQuotaDetails));
     if (watchMode) {
       console.log(`${C.dim}正在实时监听会话状态 (每 2 秒自动刷新，按 Ctrl+C 退出)...${C.reset}`);
     }

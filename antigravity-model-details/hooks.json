@@ -1,0 +1,18 @@
+{
+  "quota-snapshot": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/run-node.sh ./scripts/quota-hook.mjs pre",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/run-node.sh ./scripts/quota-hook.mjs stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

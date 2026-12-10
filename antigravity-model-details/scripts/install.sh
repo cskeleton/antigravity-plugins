@@ -9,7 +9,9 @@ PLUGIN_DIR_NAME="$(basename "$REPO_DIR")"
 chmod +x "$REPO_DIR/scripts/run-node.sh" \
          "$REPO_DIR/scripts/stats-cli.mjs" \
          "$REPO_DIR/scripts/agy-stats.mjs" \
-         "$REPO_DIR/scripts/agy-statusline.py"
+         "$REPO_DIR/scripts/agy-statusline.py" \
+         "$REPO_DIR/scripts/quota-hook.mjs" \
+         "$REPO_DIR/scripts/quota-snapshot-worker.mjs"
 
 # 1. Register plugin in ~/.gemini/config/plugins.json
 mkdir -p "$HOME/.gemini/config"

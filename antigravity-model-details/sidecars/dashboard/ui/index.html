@@ -469,6 +469,28 @@
       font-size: 11.5px;
     }
 
+    /* Quota Snapshot & Idle-Gap Grid */
+    .quota-pool-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px;
+    }
+
+    .quota-pool-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--line-border);
+      border-radius: 7px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .quota-pool-box.active-pool {
+      border-color: var(--accent-primary);
+    }
+
     /* Responsive Table (modern-web-guidance: responsive-table) */
     .table-wrapper {
       overflow: auto;
@@ -701,6 +723,38 @@
       </details>
     </section>
 
+    <!-- Section 1.5: Turn-Boundary Quota Snapshots & Idle-Gap Attribution -->
+    <section class="card" id="quota-history-card">
+      <div class="card-header">
+        <h2 class="card-title">配额快照与空窗变动（整轮结束锚点）</h2>
+        <span class="muted" id="quota-history-subtitle"></span>
+      </div>
+      <div id="quota-pool-grid" class="quota-pool-grid"></div>
+      <details id="quota-events-details" style="display: none;">
+        <summary style="cursor: pointer; font-size: 12px; font-weight: 600; color: var(--accent-primary);">
+          查看最近整轮快照变动明细
+        </summary>
+        <div tabindex="0" role="region" aria-labelledby="quota-events-caption" class="table-wrapper" style="margin-top: 8px;">
+          <table class="stackable" id="quota-events-table" style="
+            --label-2: '事件';
+            --label-3: '配额池剩余与变动';
+            --label-4: '会话';
+          ">
+            <caption id="quota-events-caption">最近整轮配额快照明细</caption>
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>事件</th>
+                <th class="col-left">各池剩余与变动（归因）</th>
+                <th>会话</th>
+              </tr>
+            </thead>
+            <tbody id="quota-events-tbody"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
     <!-- Section 2: 3-Tier Cost Hierarchy (Total = Main Session + Subagents) -->
     <section class="card">
       <div class="card-header">
@@ -878,6 +932,109 @@
       function fmtTps(tps) {
         if (tps === null || tps === undefined || Number.isNaN(Number(tps))) return '-';
         return `${tps} t/s`;
+      }
+
+      function fmtLocalTime(ts) {
+        if (!ts) return '-';
+        const d = new Date(ts);
+        if (Number.isNaN(d.getTime())) return String(ts);
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+
+      function renderQuotaHistoryCard(report) {
+        const qh = report.quotaHistory;
+        const subtitleEl = document.getElementById('quota-history-subtitle');
+        const gridEl = document.getElementById('quota-pool-grid');
+        const detailsEl = document.getElementById('quota-events-details');
+        const tbodyEl = document.getElementById('quota-events-tbody');
+
+        if (!qh || qh.recordCount === 0) {
+          subtitleEl.textContent = '0 条快照';
+          gridEl.innerHTML = '<div class="muted">尚无整轮快照，对话整轮结束后将由 Hook 自动记录。</div>';
+          detailsEl.style.display = 'none';
+          return;
+        }
+
+        subtitleEl.textContent = `累计 ${qh.recordCount} 条快照`;
+        const poolList = Object.values(qh.pools || {});
+        gridEl.innerHTML = poolList.map((p) => {
+          const isActive = p.key === qh.activePoolKey;
+          const currPct = p.current ? `${p.current.remainingPercent}%` : '-';
+          const resetTimeStr = p.current?.resetTime ? fmtLocalTime(p.current.resetTime) : '';
+          const anchorStr = p.lastTurnEnd
+            ? `${p.lastTurnEnd.remainingPercent}% (${fmtLocalTime(p.lastTurnEnd.ts)})`
+            : '暂无快照';
+          const gap = p.idleGap;
+          let gapBadge = '<span class="badge">暂无对比</span>';
+          if (gap) {
+            if (gap.resetOccurred) {
+              gapBadge = '<span class="badge badge-purple">已跨周期重置</span>';
+            } else if (gap.dropPercent >= 1) {
+              const cls = gap.dropPercent >= 5 ? 'badge-rose' : 'badge-amber';
+              gapBadge = `<span class="badge ${cls}">⚠ 空窗 -${gap.dropPercent}%</span>`;
+            } else if (gap.dropPercent > 0) {
+              gapBadge = `<span class="badge badge-amber">空窗 -${gap.dropPercent}%</span>`;
+            } else if (gap.deltaPercent > 0) {
+              gapBadge = `<span class="badge badge-emerald">+${gap.deltaPercent}%</span>`;
+            } else {
+              gapBadge = '<span class="badge badge-emerald">空窗无消耗 (0%)</span>';
+            }
+          }
+          const cyc = p.cycleSummary;
+          const cycStr = cyc
+            ? `空窗 -${cyc.cycleIdleDropPercent}% · 本机 -${cyc.cycleLocalDropPercent}% · 本周期已用 ${cyc.totalUsedPercent}%`
+            : '-';
+
+          return `
+            <div class="quota-pool-box${isActive ? ' active-pool' : ''}">
+              <div class="tier-head">
+                <span class="tier-title">${esc(p.label)}${isActive ? ' <span class="badge badge-primary">当前</span>' : ''}</span>
+                <span class="mono" style="font-weight:700;">当前 ${esc(currPct)}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px 8px;font-size:12px;">
+                <span>上次结束: <strong class="mono">${esc(anchorStr)}</strong></span>
+                ${gapBadge}
+              </div>
+              <div class="muted mono">${esc(cycStr)}${resetTimeStr ? ` · 重置 ${esc(resetTimeStr)}` : ''}</div>
+            </div>
+          `;
+        }).join('');
+
+        const events = (qh.recentEvents || []).slice(0, 10);
+        if (events.length > 0) {
+          detailsEl.style.display = 'block';
+          tbodyEl.innerHTML = events.map((ev) => {
+            const evBadge = ev.event === 'turn_start'
+              ? '<span class="badge">轮始</span>'
+              : '<span class="badge badge-primary">轮末</span>';
+            const changeHtml = Object.values(ev.changes || {}).map((c) => {
+              let deltaHtml = '';
+              if (c.deltaPercent !== null && c.deltaPercent !== 0) {
+                const attrMap = {
+                  idle: ['badge-amber', '空窗'],
+                  local: ['badge-primary', '本机'],
+                  reset: ['badge-purple', '重置']
+                };
+                const [cls, lbl] = attrMap[c.attribution] || ['', ''];
+                const sign = c.deltaPercent > 0 ? '+' : '';
+                deltaHtml = ` <span class="badge ${cls}">${sign}${c.deltaPercent}%${lbl ? ` · ${lbl}` : ''}</span>`;
+              }
+              return `<span class="mono"><strong>${esc(c.label)}</strong> ${c.remainingPercent}%</span>${deltaHtml}`;
+            }).join(' <span class="muted">│</span> ');
+            const convStr = ev.conversationId ? `${esc(ev.conversationId.slice(0, 8))}…` : '-';
+            return `
+              <tr>
+                <th class="mono">${esc(fmtLocalTime(ev.ts))}</th>
+                <td>${evBadge}</td>
+                <td class="col-left"><span class="cell-val">${changeHtml || '-'}</span></td>
+                <td class="mono muted">${convStr}</td>
+              </tr>
+            `;
+          }).join('');
+        } else {
+          detailsEl.style.display = 'none';
+        }
       }
 
       function setTableLabels(tableEl, labels) {
@@ -1101,6 +1258,9 @@
           ${sub.count > 0 ? `<span class="banner-sep" aria-hidden="true">│</span><span class="muted">主会话 <span class="mono">${fmtTtft(mainAvgTtft)} / ${fmtTps(mainAvgTps)}</span></span>` : ''}
           ${lt ? `<span class="banner-sep" aria-hidden="true">│</span><span class="muted">本条消息 (#${lt.turnIndex}): TTFT <span class="mono">${fmtTtft(ltAvgTtft)}</span> · E2E TPS <span class="mono">${fmtTps(ltAvgTps)}</span></span>` : ''}
         `;
+
+        // 1.5 Quota Snapshot & Idle-Gap Card
+        renderQuotaHistoryCard(report);
 
         // 2. Active Model Identity & Quota
         const q = activeSession.currentQuota;

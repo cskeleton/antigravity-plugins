@@ -10,8 +10,9 @@
 
 1. **紧凑实时状态横幅（本条消息 + 当前上下文窗口）**
    - 实时统计**当前这条用户消息（Latest Turn）**触发的模型调用次数、新增输入（`inputTokens`）、缓存命中（`cacheReadTokens`）、缓存写入（`cacheWriteTokens`）、缓存命中率，以及总输出（细分为 🧠 Thinking 思考 Token 与 💬 Response 回复 Token）。
-2. **模型身份与配额监控**
+2. **模型身份、配额监控与整轮快照（空窗期追踪）**
    - 展示服务端实际返回的底层模型 ID（`responseModel`，如 `gemini-4-hydrogen`、`gemini-4-argon`、`claude-opus-5-5-high`、`gemini-3.8-flash-tiered`）、可读名称（`modelDisplayName`）、内部枚举（`model_enum`）、API 提供商（`apiProvider`），以及当前模型的**剩余配额百分比与重置时间倒计时**。
+   - 通过原生插件 Hook（`PreInvocation` 轮始 + `Stop` 根会话全空闲）非阻塞记录整轮结束配额快照至 `~/.gemini/antigravity/plugin_data/antigravity-model-details/quota-history.jsonl`，自动对比「上次整轮结束剩余」与「当前剩余」，拆分**空窗期（非本机/他人）扣减**与**本机轮次消耗**。
 3. **双口径上下文窗口水位与结构拆解**
    - **服务商实际已用上下文**：最后一次调用的 `input + cacheRead + cacheWrite` 对比当前模型的动态最大窗口（如 Gemini `512K` / `256K`、Claude `840K`）。
    - **Antigravity 内部估算上下文**：显示 `estimatedTokensUsed` 及估算百分比（Antigravity 通常在上下文接近 `maxContextTokens` 的 `95%–100%` 时触发自动压缩）。
@@ -63,18 +64,22 @@ chmod +x scripts/install.sh
 ```text
 antigravity-model-details/
 ├── plugin.json                     # 插件清单
+├── hooks.json                        # 原生生命周期 Hook（整轮开始/结束自动配额快照）
 ├── README.md                       # 英文说明文档
 ├── README.zh.md                    # 中文说明文档
 ├── assets/logo.svg                 # 插件图标
 ├── lib/
 │   ├── stats-core.mjs              # 核心采集、三级聚合与多源降级引擎
+│   ├── quota-history.mjs           # 配额快照存储、空窗扣减归因分析
 │   └── proto-lite.mjs              # 零依赖 Protobuf 解码器（供离线 SQLite 回退使用）
 ├── scripts/
 │   ├── install.sh                  # 一键注册插件、命令与 TUI statusLine
 │   ├── run-node.sh                 # Node 运行时自动寻路包装脚本
-│   ├── stats-cli.mjs               # Markdown / Compact / JSON 报表工具
-│   ├── agy-stats.mjs               # TUI / 终端 ANSI 彩色详情看板 (支持 --watch)
-│   └── agy-statusline.py           # agy TUI 双行实时状态栏脚本
+│   ├── stats-cli.mjs               # Markdown / Compact / JSON / --quota-history 报表工具
+│   ├── agy-stats.mjs               # TUI / 终端 ANSI 彩色详情看板 (支持 --watch / --quota)
+│   ├── agy-statusline.py           # agy TUI 双行实时状态栏脚本
+│   ├── quota-hook.mjs              # 非阻塞 Hook 入口（PreInvocation[0] & Stop）
+│   └── quota-snapshot-worker.mjs   # 后台配额快照采集 Worker
 ├── sidecars/dashboard/
 │   ├── sidecar.json                # 右侧辅助面板 (AUX_PANE) Sidecar 配置
 │   ├── server.mjs                  # 基于官方 sidecar_sdk 的后端服务

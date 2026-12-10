@@ -12,6 +12,7 @@ import {
   getFullSessionReport,
   listRecentSessions,
 } from '../../lib/stats-core.mjs';
+import { analyzeQuotaHistory } from '../../lib/quota-history.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const UI_HTML_PATH = join(__dirname, 'ui', 'index.html');
@@ -61,9 +62,13 @@ async function main() {
   app.api('/api/report', handleReport, 'POST');
   app.api('/api/report', handleReport, 'GET');
 
-  // API: Model quotas
+  // API: Model quotas + snapshot history
   const handleQuotas = async () => {
-    return await fetchModelQuotas();
+    const quotas = await fetchModelQuotas();
+    return {
+      ...quotas,
+      history: analyzeQuotaHistory(quotas),
+    };
   };
   app.api('/api/quotas', handleQuotas, 'POST');
   app.api('/api/quotas', handleQuotas, 'GET');

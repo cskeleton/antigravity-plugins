@@ -10,8 +10,9 @@ A real-time model identity, context window, and token usage monitor plugin for *
 
 1. **Compact Live Status Banner (Latest Turn + Context Window)**
    - Tracks call count, new input (`inputTokens`), cache hit (`cacheReadTokens`), cache write (`cacheWriteTokens`), cache hit rate, and output tokens (split into Thinking tokens and Response tokens) for the **latest user turn**.
-2. **Model Identity & Quota Monitor**
+2. **Model Identity, Quota Monitor & Turn-Boundary Snapshots**
    - Displays the actual backend model ID returned by the server (`responseModel`, e.g., `gemini-4-hydrogen`, `gemini-4-argon`, `claude-opus-5-5-high`, `gemini-3.8-flash-tiered`), human-readable display name (`modelDisplayName`), internal enum (`model_enum`), API provider (`apiProvider`), and remaining **model quota percentage & reset countdown**.
+   - Uses native plugin hooks (`PreInvocation` at turn start + `Stop` when root session is idle) to non-blockingly snapshot quota pools to `~/.gemini/antigravity/plugin_data/antigravity-model-details/quota-history.jsonl`, separating **idle-gap drops** (external/shared usage) from **local active-turn drops**.
 3. **Dual-Metric Context Window Watermark & Breakdown**
    - **Provider Actual Context**: `input + cacheRead + cacheWrite` from the latest call compared against the model's dynamic max context window (e.g., Gemini `512K` / `256K`, Claude `840K`).
    - **Antigravity Estimated Context**: Shows `estimatedTokensUsed` and percentage (Antigravity typically triggers auto-compaction near `95%–100%` of `maxContextTokens`).
@@ -64,18 +65,22 @@ chmod +x scripts/install.sh
 ```text
 antigravity-model-details/
 ├── plugin.json                     # Plugin manifest
+├── hooks.json                        # Lifecycle hooks (turn-boundary quota snapshots)
 ├── README.md                       # English documentation
 ├── README.zh.md                    # Chinese documentation
 ├── assets/logo.svg                 # Plugin icon
 ├── lib/
 │   ├── stats-core.mjs              # Core collector, 3-tier aggregator & fallback engine
+│   ├── quota-history.mjs           # Quota snapshot storage & idle-gap attribution
 │   └── proto-lite.mjs              # Zero-dependency Protobuf decoder (for offline SQLite fallback)
 ├── scripts/
 │   ├── install.sh                  # One-step installer for plugin, CLI & TUI statusLine
 │   ├── run-node.sh                 # Node.js runtime wrapper
-│   ├── stats-cli.mjs               # Markdown / Compact / JSON reporter
-│   ├── agy-stats.mjs               # TUI / terminal ANSI dashboard (supports --watch)
-│   └── agy-statusline.py           # agy TUI two-line status bar script
+│   ├── stats-cli.mjs               # Markdown / Compact / JSON / --quota-history reporter
+│   ├── agy-stats.mjs               # TUI / terminal ANSI dashboard (--watch / --quota)
+│   ├── agy-statusline.py           # agy TUI two-line status bar script
+│   ├── quota-hook.mjs              # Non-blocking hook entrypoint (PreInvocation[0] & Stop)
+│   └── quota-snapshot-worker.mjs   # Background quota snapshot worker
 ├── sidecars/dashboard/
 │   ├── sidecar.json                # Auxiliary Pane (AUX_PANE) Sidecar config
 │   ├── server.mjs                  # Backend server using sidecar_sdk

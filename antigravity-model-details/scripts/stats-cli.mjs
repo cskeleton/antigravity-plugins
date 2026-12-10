@@ -3,10 +3,15 @@
  * @fileoverview CLI entry point for Antigravity Model Details & Usage Statistics.
  *
  * Usage:
- *   node scripts/stats-cli.mjs [conversationId] [--compact | --markdown | --json | --sessions]
+ *   node scripts/stats-cli.mjs [conversationId] [--compact | --markdown | --json | --sessions | --quota-history]
  */
 
-import { getFullSessionReport, listRecentSessions } from '../lib/stats-core.mjs';
+import {
+  fetchModelQuotas,
+  getFullSessionReport,
+  listRecentSessions,
+} from '../lib/stats-core.mjs';
+import { analyzeQuotaHistory } from '../lib/quota-history.mjs';
 
 function fmtNum(n) {
   if (n === null || n === undefined || Number.isNaN(Number(n))) return '-';
@@ -27,6 +32,85 @@ function fmtTtft(sec) {
 
 function fmtTps(tps) {
   return tps !== null && tps !== undefined && !Number.isNaN(Number(tps)) ? `${tps} t/s` : '-';
+}
+
+function fmtLocalTime(ts) {
+  if (!ts) return '-';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return String(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtIdleGapText(idleGap) {
+  if (!idleGap) return '-';
+  if (idleGap.resetOccurred) return '已跨周期重置';
+  if (idleGap.dropPercent > 0) return `空窗扣减 -${idleGap.dropPercent}%`;
+  if (idleGap.deltaPercent > 0) return `回升 +${idleGap.deltaPercent}%`;
+  return '无明显变动 (0%)';
+}
+
+function fmtAttributionLabel(attr) {
+  if (attr === 'idle') return '空窗/外部';
+  if (attr === 'local') return '本机轮次';
+  if (attr === 'reset') return '周期重置';
+  if (attr === 'baseline') return '基准';
+  return '无变化';
+}
+
+function renderQuotaHistorySection(qh, includeHeading = true) {
+  if (!qh) return '';
+  const out = [];
+  if (includeHeading) {
+    out.push(`### 5. 配额快照与空窗期变动（整轮结束锚点）`);
+  } else {
+    out.push(`## 📊 配额快照与空窗期变动`);
+  }
+  out.push(`> **快照文件**: \`${qh.historyPath}\` · **累计记录**: ${qh.recordCount} 条`);
+  out.push('');
+
+  const poolList = Object.values(qh.pools || {});
+  if (poolList.length > 0) {
+    out.push(`| 配额池 | 当前剩余 | 上次整轮结束 | 空窗期变动 | 当前周期累计 (空窗 / 本机) |`);
+    out.push(`| :--- | ---: | :--- | :--- | :--- |`);
+    for (const p of poolList) {
+      const currStr = p.current ? `**${p.current.remainingPercent}%**` : '-';
+      const anchorStr = p.lastTurnEnd
+        ? `${p.lastTurnEnd.remainingPercent}% (${fmtLocalTime(p.lastTurnEnd.ts)})`
+        : '暂无快照';
+      const gapStr = fmtIdleGapText(p.idleGap);
+      const cycleStr = p.cycleSummary
+        ? `空窗 -${p.cycleSummary.cycleIdleDropPercent}% / 本机 -${p.cycleSummary.cycleLocalDropPercent}%`
+        : '-';
+      out.push(`| **${p.label}** | ${currStr} | ${anchorStr} | ${gapStr} | ${cycleStr} |`);
+    }
+    out.push('');
+  }
+
+  const events = (qh.recentEvents || []).slice(0, includeHeading ? 6 : 12);
+  if (events.length > 0) {
+    out.push(`#### 最近 ${events.length} 次整轮快照明细`);
+    out.push(`| 时间 | 事件 | 各池剩余与变动 | 会话 |`);
+    out.push(`| :--- | :--- | :--- | :--- |`);
+    for (const ev of events) {
+      const evName = ev.event === 'turn_start' ? '轮始' : '轮末';
+      const changeParts = Object.values(ev.changes || {}).map((c) => {
+        const deltaStr =
+          c.deltaPercent === null
+            ? ''
+            : c.deltaPercent === 0
+              ? ' (0%)'
+              : ` (${c.deltaPercent > 0 ? '+' : ''}${c.deltaPercent}% · ${fmtAttributionLabel(c.attribution)})`;
+        return `**${c.label}** ${c.remainingPercent}%${deltaStr}`;
+      });
+      const convStr = ev.conversationId ? `\`${ev.conversationId.slice(0, 8)}…\`` : '-';
+      out.push(`| ${fmtLocalTime(ev.ts)} | ${evName} | ${changeParts.join(' · ') || '-'} | ${convStr} |`);
+    }
+  } else {
+    out.push(`*尚无整轮快照，对话整轮结束后将由 Hook 自动记录。*`);
+  }
+
+  return out.join('\n');
 }
 
 function renderCompactSummary(report) {
@@ -90,6 +174,14 @@ function renderMarkdownReport(report) {
   if (q && q.remainingPercent !== null) {
     out.push(
       `| **当前模型配额剩余** | **${q.remainingPercent}%** | 重置时间: \`${q.resetTime || '-'}\` |`
+    );
+  }
+  const activePool = report.quotaHistory?.activePoolKey
+    ? report.quotaHistory.pools?.[report.quotaHistory.activePoolKey]
+    : null;
+  if (activePool?.lastTurnEnd) {
+    out.push(
+      `| **上次整轮结束快照** | **${activePool.lastTurnEnd.remainingPercent}%** (${fmtLocalTime(activePool.lastTurnEnd.ts)}) | ${fmtIdleGapText(activePool.idleGap)} |`
     );
   }
   out.push(
@@ -185,6 +277,11 @@ function renderMarkdownReport(report) {
     }
   }
 
+  if (report.quotaHistory && report.quotaHistory.recordCount > 0) {
+    out.push('');
+    out.push(renderQuotaHistorySection(report.quotaHistory, true));
+  }
+
   return out.join('\n');
 }
 
@@ -197,6 +294,17 @@ async function main() {
   if (flags.has('--sessions')) {
     const sessions = await listRecentSessions(25);
     console.log(JSON.stringify(sessions, null, 2));
+    return;
+  }
+
+  if (flags.has('--quota-history')) {
+    const quotas = await fetchModelQuotas();
+    const qh = analyzeQuotaHistory(quotas);
+    if (flags.has('--json')) {
+      console.log(JSON.stringify(qh, null, 2));
+    } else {
+      console.log(renderQuotaHistorySection(qh, false));
+    }
     return;
   }
 

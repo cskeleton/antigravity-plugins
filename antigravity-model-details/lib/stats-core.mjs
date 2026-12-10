@@ -8,15 +8,18 @@
  *   Tier 3: Local conversation transcript (`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`)
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { decodeGeneratorMetadataBlob } from './proto-lite.mjs';
+import { analyzeQuotaHistory } from './quota-history.mjs';
 
 const HOME = homedir();
 const AGY_DIR = process.env.ANTIGRAVITY_APP_DATA_DIR
-  ? join(HOME, '.gemini', process.env.ANTIGRAVITY_APP_DATA_DIR)
+  ? isAbsolute(process.env.ANTIGRAVITY_APP_DATA_DIR)
+    ? process.env.ANTIGRAVITY_APP_DATA_DIR
+    : join(HOME, '.gemini', process.env.ANTIGRAVITY_APP_DATA_DIR)
   : join(HOME, '.gemini', 'antigravity');
 const AGY_CLI_DIR = join(HOME, '.gemini', 'antigravity-cli');
 
@@ -39,34 +42,79 @@ const KNOWN_MODEL_LABELS = {
 };
 
 /**
- * Discovers Language Server address and CSRF token from environment or daemon file.
- * @returns {{ address: string, csrfToken: string } | null}
+ * Checks whether a process PID is currently alive.
+ * @param {number} pid
+ * @returns {boolean}
  */
-export function discoverLanguageServer() {
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Discovers candidate Language Server endpoints (env override first, then alive daemon hubs sorted by mtime desc).
+ * @returns {Array<{ address: string, csrfToken: string, pid?: number }>}
+ */
+export function discoverLanguageServerCandidates() {
+  const candidates = [];
   if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
-    return {
+    candidates.push({
       address: process.env.ANTIGRAVITY_LS_ADDRESS,
       csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
-    };
+    });
   }
-  const daemonDir = join(AGY_DIR, 'daemon');
-  if (existsSync(daemonDir)) {
+
+  const hubEntries = [];
+  for (const baseDir of [AGY_DIR, AGY_CLI_DIR]) {
+    const daemonDir = join(baseDir, 'daemon');
+    if (!existsSync(daemonDir)) continue;
     try {
-      const files = readdirSync(daemonDir).filter((f) => f.startsWith('hub_') && f.endsWith('.json'));
+      const files = readdirSync(daemonDir).filter(
+        (f) => f.startsWith('hub_') && f.endsWith('.json')
+      );
       for (const f of files) {
-        const raw = JSON.parse(readFileSync(join(daemonDir, f), 'utf-8'));
-        if (raw.httpPort && raw.csrfToken) {
-          return {
+        const fullPath = join(daemonDir, f);
+        try {
+          const mtimeMs = statSync(fullPath).mtimeMs;
+          const raw = JSON.parse(readFileSync(fullPath, 'utf-8'));
+          if (!raw.httpPort || !raw.csrfToken) continue;
+          const pid = Number(raw.pid);
+          if (pid && !isPidAlive(pid)) continue;
+          hubEntries.push({
             address: `127.0.0.1:${raw.httpPort}`,
             csrfToken: raw.csrfToken,
-          };
+            pid: pid || undefined,
+            mtimeMs,
+          });
+        } catch {
+          // Ignore malformed hub file
         }
       }
     } catch {
-      // Ignore daemon discovery errors
+      // Ignore daemon directory errors
     }
   }
-  return null;
+
+  hubEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const h of hubEntries) {
+    if (!candidates.some((c) => c.address === h.address)) {
+      candidates.push({ address: h.address, csrfToken: h.csrfToken, pid: h.pid });
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Discovers Language Server address and CSRF token from environment or alive daemon file.
+ * @returns {{ address: string, csrfToken: string } | null}
+ */
+export function discoverLanguageServer() {
+  return discoverLanguageServerCandidates()[0] || null;
 }
 
 /**
@@ -77,30 +125,72 @@ export function discoverLanguageServer() {
  * @returns {Promise<object | null>}
  */
 export async function lsrpc(method, body = {}, timeoutMs = 2500) {
-  const ls = discoverLanguageServer();
-  if (!ls) return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(
-      `http://${ls.address}/exa.language_server_pb.LanguageServerService/${method}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-codeium-csrf-token': ls.csrfToken,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
+  const candidates = discoverLanguageServerCandidates();
+  if (candidates.length === 0) return null;
+
+  for (const ls of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(
+        `http://${ls.address}/exa.language_server_pb.LanguageServerService/${method}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-codeium-csrf-token': ls.csrfToken,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        }
+      );
+      if (res.ok) {
+        return await res.json();
       }
-    );
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+    } catch {
+      // Try next alive candidate
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  return null;
+}
+
+/**
+ * Checks whether a conversation ID is a root conversation (not a subagent or swarm worker).
+ * Returns `true` if confirmed root or not yet indexed in `conversation_summaries.db`.
+ * @param {string} conversationId
+ * @returns {boolean}
+ */
+export function isRootConversation(conversationId) {
+  if (!conversationId) return true;
+  for (const baseDir of [AGY_DIR, AGY_CLI_DIR]) {
+    const sumDbPath = join(baseDir, 'conversation_summaries.db');
+    if (!existsSync(sumDbPath)) continue;
+    let db;
+    try {
+      db = new DatabaseSync(sumDbPath, { readOnly: true });
+      const row = db
+        .prepare(
+          'SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1'
+        )
+        .get(conversationId);
+      if (row) {
+        const hasParent =
+          row.parent_conversation_id !== null &&
+          row.parent_conversation_id !== undefined &&
+          String(row.parent_conversation_id).trim() !== '';
+        return !hasParent && Number(row.nesting_depth || 0) === 0;
+      }
+    } catch {
+      // Ignore SQLite read errors
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+  }
+  return true;
 }
 
 /**
@@ -1053,6 +1143,11 @@ export async function getFullSessionReport(targetConversationId) {
       },
     },
     quotas: quotaData,
+    quotaHistory: analyzeQuotaHistory(quotaData, {
+      activeModelEnum: currentModelEnum,
+      activeModelId: currentModelId,
+      activeLabel: matchedQuota?.label || activeAnalysis.contextWindow.modelDisplayName,
+    }),
   };
 }
 
