@@ -90,4 +90,4 @@ cd antigravity-plugins
 
 ## 开源协议
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)（`LicenseRef-MITNC-1.0`）。自协议变更提交起生效；此前版本仍适用 MIT。

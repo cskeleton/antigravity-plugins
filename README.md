@@ -90,4 +90,4 @@ You can also install only the plugin you need by running the corresponding `scri
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`). Effective from the license-switch commit; prior versions remain under MIT.
